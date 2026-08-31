@@ -1,0 +1,178 @@
+//@version=6
+// ICC Levels — type your levels once, they get drawn and watched on the chart.
+// TradingView: Pine Editor -> Open -> New indicator -> paste this over it -> Save -> Add to chart.
+indicator("ICC Levels", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+
+// ─── levels ───────────────────────────────────────────────────────────────────
+levelsInput = input.text_area("29605.50 | prior day high | R\n29588.50 | volume node high | R\n29506.00 | overnight high | R\n29426.00 | midpoint | P\n29296.50 | session low | S\n29283.50 | prior day low | S\n29237.25 | downside objective | T\n29206.75 | lower objective | T\n29173.50 | invalidation | X", "One level per line", group = "Levels", tooltip = "Format:  price | label | type\n\ntype is one of:\n  R resistance    S support    P pivot\n  T target        X invalidation\nLeave the type off and it colours by which side of price the level is on.\n\nZones — two prices either side of a tilde:\n  29500~29520 | FVG | R\n\nLabel and type are both optional:\n  29426\n  29426 | midpoint\n\nCommas in prices are fine (29,506.00).\nBlank lines and lines starting with // are ignored.")
+
+// ─── style ────────────────────────────────────────────────────────────────────
+extendLeft  = input.bool(false, "Extend lines left as well", group = "Style")
+lookback    = input.int(500, "Draw back this many bars", minval = 0, maxval = 5000, group = "Style")
+lineWidth   = input.int(1, "Line width", minval = 1, maxval = 4, group = "Style")
+lineStyleIn = input.string("Solid", "Line style", options = ["Solid", "Dashed", "Dotted"], group = "Style")
+showLabels  = input.bool(true, "Show labels", group = "Style")
+showPrice   = input.bool(true, "Put the price in the label", group = "Style")
+labelOffset = input.int(3, "Label offset (bars right)", minval = 0, maxval = 50, group = "Style")
+labelSizeIn = input.string("Small", "Label size", options = ["Tiny", "Small", "Normal", "Large"], group = "Style")
+zoneTransp  = input.int(85, "Zone transparency", minval = 0, maxval = 100, group = "Style")
+
+colR = input.color(#ef5350, "Resistance",   group = "Style", inline = "c1")
+colS = input.color(#26a69a, "Support",      group = "Style", inline = "c1")
+colP = input.color(#2962ff, "Pivot",        group = "Style", inline = "c2")
+colT = input.color(#ab47bc, "Target",       group = "Style", inline = "c2")
+colX = input.color(#ff9800, "Invalidation", group = "Style", inline = "c3")
+
+// ─── filter / table / alerts ──────────────────────────────────────────────────
+filterOn  = input.bool(false, "Only draw levels near price", group = "Filter")
+filterPct = input.float(1.5, "…within this % of price", minval = 0.05, step = 0.05, group = "Filter")
+
+showTable = input.bool(true, "Show distance table", group = "Distance table")
+tableRows = input.int(5, "Rows (nearest first)", minval = 1, maxval = 20, group = "Distance table")
+tablePos  = input.string("Top right", "Position", options = ["Top right", "Middle right", "Bottom right", "Top left", "Bottom left"], group = "Distance table")
+
+alertsOn     = input.bool(true, "Alert when price crosses a level", group = "Alerts", tooltip = "In TradingView, create the alert with condition = 'Any alert() function call'.")
+alertOnClose = input.bool(true, "Only on bar close", group = "Alerts")
+
+// ─── parsing ──────────────────────────────────────────────────────────────────
+// Parsed once on the first bar — inputs cannot change mid-run.
+var array<float>  pTop   = array.new<float>()   // upper edge, or the level itself
+var array<float>  pBot   = array.new<float>()   // lower edge, equal to pTop for a plain line
+var array<string> pLabel = array.new<string>()
+var array<string> pType  = array.new<string>()
+
+toPrice(string s) =>
+    str.tonumber(str.replace_all(str.replace_all(s, ",", ""), " ", ""))
+
+typeColor(string t, float price) =>
+    // No explicit type: colour by which side of current price the level sits on.
+    string resolved = t == "" ? (price >= close ? "R" : "S") : t
+    resolved == "R" ? colR : resolved == "S" ? colS : resolved == "P" ? colP : resolved == "T" ? colT : resolved == "X" ? colX : color.gray
+
+priceText(float top, float bot) =>
+    top == bot ? str.tostring(top, format.mintick) : str.tostring(bot, format.mintick) + "–" + str.tostring(top, format.mintick)
+
+if barstate.isfirst
+    array<string> rows = str.split(levelsInput, "\n")
+    for row in rows
+        string entry = str.trim(row)
+        if str.length(entry) > 0 and not str.startswith(entry, "//")
+            array<string> parts = str.split(entry, "|")
+            string priceField = str.trim(array.get(parts, 0))
+            string labelField = array.size(parts) > 1 ? str.trim(array.get(parts, 1)) : ""
+            string typeField  = array.size(parts) > 2 ? str.upper(str.trim(array.get(parts, 2))) : ""
+
+            if str.length(typeField) > 1
+                typeField := str.substring(typeField, 0, 1)
+            if typeField != "R" and typeField != "S" and typeField != "P" and typeField != "T" and typeField != "X"
+                typeField := ""
+
+            float top = na
+            float bot = na
+            if str.contains(priceField, "~")
+                array<string> edges = str.split(priceField, "~")
+                float a = toPrice(array.get(edges, 0))
+                float b = array.size(edges) > 1 ? toPrice(array.get(edges, 1)) : na
+                if not na(a) and not na(b)
+                    top := math.max(a, b)
+                    bot := math.min(a, b)
+            else
+                float p = toPrice(priceField)
+                if not na(p)
+                    top := p
+                    bot := p
+
+            if not na(top)
+                array.push(pTop, top)
+                array.push(pBot, bot)
+                array.push(pLabel, labelField)
+                array.push(pType, typeField)
+
+// ─── drawing ──────────────────────────────────────────────────────────────────
+var array<line>  drawnLines  = array.new<line>()
+var array<label> drawnLabels = array.new<label>()
+var array<box>   drawnBoxes  = array.new<box>()
+
+lineStyle  = lineStyleIn == "Dashed" ? line.style_dashed : lineStyleIn == "Dotted" ? line.style_dotted : line.style_solid
+labelSize  = labelSizeIn == "Tiny" ? size.tiny : labelSizeIn == "Normal" ? size.normal : labelSizeIn == "Large" ? size.large : size.small
+extendMode = extendLeft ? extend.both : extend.right
+
+if barstate.islast
+    for l in drawnLines
+        line.delete(l)
+    for lb in drawnLabels
+        label.delete(lb)
+    for b in drawnBoxes
+        box.delete(b)
+    array.clear(drawnLines)
+    array.clear(drawnLabels)
+    array.clear(drawnBoxes)
+
+    int xLeft  = bar_index - math.min(lookback, bar_index)
+    int xRight = bar_index
+
+    for [i, top] in pTop
+        float bot  = array.get(pBot, i)
+        float mid  = (top + bot) / 2
+        bool  near = not filterOn or math.abs(mid - close) / close * 100 <= filterPct
+
+        if near
+            color c = typeColor(array.get(pType, i), mid)
+
+            if top == bot
+                array.push(drawnLines, line.new(xLeft, top, xRight, top, xloc = xloc.bar_index, extend = extendMode, color = c, style = lineStyle, width = lineWidth))
+            else
+                array.push(drawnBoxes, box.new(xLeft, top, xRight, bot, xloc = xloc.bar_index, extend = extendMode, border_color = c, border_width = lineWidth, bgcolor = color.new(c, zoneTransp)))
+
+            if showLabels
+                string text = array.get(pLabel, i)
+                if showPrice
+                    text := str.length(text) > 0 ? priceText(top, bot) + "  " + text : priceText(top, bot)
+                if str.length(text) > 0
+                    array.push(drawnLabels, label.new(bar_index + labelOffset, top, text, xloc = xloc.bar_index, style = label.style_label_left, color = color.new(c, 15), textcolor = color.white, size = labelSize))
+
+// ─── distance table ───────────────────────────────────────────────────────────
+var table distTable = na
+
+if showTable and barstate.islast and array.size(pTop) > 0
+    if not na(distTable)
+        table.delete(distTable)
+
+    string tPos = tablePos == "Middle right" ? position.middle_right : tablePos == "Bottom right" ? position.bottom_right : tablePos == "Top left" ? position.top_left : tablePos == "Bottom left" ? position.bottom_left : position.top_right
+    int shown = math.min(tableRows, array.size(pTop))
+    distTable := table.new(tPos, 3, shown + 1, border_width = 1)
+
+    table.cell(distTable, 0, 0, "Level", text_color = color.white, bgcolor = color.new(color.gray, 40), text_size = size.tiny)
+    table.cell(distTable, 1, 0, "Dist",  text_color = color.white, bgcolor = color.new(color.gray, 40), text_size = size.tiny)
+    table.cell(distTable, 2, 0, "",      text_color = color.white, bgcolor = color.new(color.gray, 40), text_size = size.tiny)
+
+    array<float> dists = array.new<float>()
+    for [i, top] in pTop
+        array.push(dists, math.abs((top + array.get(pBot, i)) / 2 - close))
+
+    array<int> order = array.sort_indices(dists, order.ascending)
+
+    for r = 0 to shown - 1
+        int   idx  = array.get(order, r)
+        float top  = array.get(pTop, idx)
+        float bot  = array.get(pBot, idx)
+        float diff = (top + bot) / 2 - close
+        color c    = typeColor(array.get(pType, idx), (top + bot) / 2)
+
+        table.cell(distTable, 0, r + 1, priceText(top, bot), text_color = c, text_size = size.tiny)
+        table.cell(distTable, 1, r + 1, (diff > 0 ? "▲ " : "▼ ") + str.tostring(math.abs(diff), format.mintick), text_color = c, text_size = size.tiny)
+        table.cell(distTable, 2, r + 1, array.get(pLabel, idx), text_color = color.new(color.white, 20), text_size = size.tiny)
+
+// ─── alerts ───────────────────────────────────────────────────────────────────
+// Fires when the close crosses a level, either direction.
+bool alertGate = alertsOn and (not alertOnClose or barstate.isconfirmed)
+
+if alertGate
+    for [i, top] in pTop
+        float bot = array.get(pBot, i)
+        bool crossedUp   = close > top and close[1] <= top
+        bool crossedDown = close < bot and close[1] >= bot
+        if crossedUp or crossedDown
+            string name = array.get(pLabel, i)
+            string dir  = crossedUp ? "crossed up through" : "crossed down through"
+            alert(syminfo.ticker + " " + dir + " " + priceText(top, bot) + (str.length(name) > 0 ? " (" + name + ")" : ""), alertOnClose ? alert.freq_once_per_bar_close : alert.freq_once_per_bar)
